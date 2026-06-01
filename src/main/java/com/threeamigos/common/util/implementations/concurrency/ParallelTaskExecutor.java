@@ -273,16 +273,19 @@ public class ParallelTaskExecutor implements AutoCloseable {
         static {
             INSTANCE = ParallelTaskExecutor.createExecutor();
             // Register a shutdown hook to gracefully terminate the singleton executor
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                try {
-                    INSTANCE.shutdown();
-                    INSTANCE.awaitTermination(5, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    // Force shutdown if the graceful shutdown is interrupted
-                    INSTANCE.shutdownNow();
-                }
-            }, "ParallelTaskExecutor-ShutdownHook"));
+            Runtime.getRuntime().addShutdownHook(
+                    new Thread(() -> runShutdownHook(INSTANCE), "ParallelTaskExecutor-ShutdownHook"));
+        }
+    }
+
+    static void runShutdownHook(ParallelTaskExecutor instance) {
+        try {
+            instance.shutdown();
+            instance.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            // Force shutdown if the graceful shutdown is interrupted
+            instance.shutdownNow();
         }
     }
 
@@ -401,9 +404,15 @@ public class ParallelTaskExecutor implements AutoCloseable {
     }
 
     private static ExecutorService tryCreateVirtualExecutor() {
-        try {
+        return tryCreateVirtualExecutor(() -> {
             java.lang.reflect.Method method = Executors.class.getMethod("newVirtualThreadPerTaskExecutor");
             return (ExecutorService) method.invoke(null);
+        });
+    }
+
+    private static ExecutorService tryCreateVirtualExecutor(Callable<ExecutorService> factory) {
+        try {
+            return factory.call();
         } catch (Exception e) {
             return null;
         }
@@ -689,15 +698,20 @@ public class ParallelTaskExecutor implements AutoCloseable {
                 if (remainingNanos <= 0) {
                     return false;
                 }
-                long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos);
-                // Optimized: ensure we wait at least 1ms if time remains
-                if (remainingMillis <= 0 && remainingNanos > 0) {
-                    remainingMillis = 1;
-                }
+                long remainingMillis = toWaitMillis(remainingNanos);
                 completionLock.wait(remainingMillis);
             }
         }
         return true;
+    }
+
+    static long toWaitMillis(long remainingNanos) {
+        long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos);
+        // Optimized: ensure we wait at least 1ms if time remains
+        if (remainingMillis <= 0 && remainingNanos > 0) {
+            return 1;
+        }
+        return remainingMillis;
     }
 
     /**

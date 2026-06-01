@@ -525,6 +525,135 @@ class ParallelTaskExecutorTest {
     }
 
     @Test
+    @DisplayName("tryCreateVirtualExecutor should return null when factory throws")
+    void shouldReturnNullWhenVirtualFactoryThrows() throws Exception {
+        Method method = ParallelTaskExecutor.class
+                .getDeclaredMethod("tryCreateVirtualExecutor", Callable.class);
+        method.setAccessible(true);
+
+        Callable<ExecutorService> failingFactory = () -> {
+            throw new IllegalStateException("simulated factory failure");
+        };
+
+        ExecutorService created = (ExecutorService) method.invoke(null, failingFactory);
+        assertNull(created);
+    }
+
+    @Test
+    @DisplayName("toWaitMillis should round sub-millisecond waits to one millisecond")
+    void shouldRoundSubMillisecondWaitToOneMillisecond() {
+        assertEquals(1L, ParallelTaskExecutor.toWaitMillis(1));
+        assertEquals(1L, ParallelTaskExecutor.toWaitMillis(999_999));
+    }
+
+    @Test
+    @DisplayName("toWaitMillis should preserve millisecond waits")
+    void shouldPreserveMillisecondWaits() {
+        assertEquals(0L, ParallelTaskExecutor.toWaitMillis(0));
+        assertEquals(1L, ParallelTaskExecutor.toWaitMillis(1_000_000));
+        assertEquals(2L, ParallelTaskExecutor.toWaitMillis(2_000_000));
+    }
+
+    @Test
+    @DisplayName("schedule should keep pending count when submit fails and other tasks are still pending")
+    void shouldKeepPendingCountWhenSubmitFailsWithOtherPendingTasks() throws Exception {
+        ParallelTaskExecutor executor = ParallelTaskExecutor.createExecutor(1);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        try {
+            executor.submit(() -> {
+                started.countDown();
+                awaitSilently(release);
+            });
+            assertTrue(started.await(1, TimeUnit.SECONDS));
+            assertEquals(1, executor.getPendingTaskCount());
+
+            ExecutorService failing = new ExecutorService() {
+                @Override public void shutdown() {}
+                @Override public List<Runnable> shutdownNow() { return Collections.emptyList(); }
+                @Override public boolean isShutdown() { return false; }
+                @Override public boolean isTerminated() { return false; }
+                @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return false; }
+                @Override public <T> Future<T> submit(Callable<T> task) { throw new RuntimeException("boom"); }
+                @Override public <T> Future<T> submit(Runnable task, T result) { throw new RuntimeException("boom"); }
+                @Override public Future<?> submit(Runnable task) { throw new RuntimeException("boom"); }
+                @Override public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+                @Override public <T> List<Future<T>> invokeAll(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+                @Override public <T> T invokeAny(Collection<? extends Callable<T>> tasks) { throw new UnsupportedOperationException(); }
+                @Override public <T> T invokeAny(Collection<? extends Callable<T>> tasks, long timeout, TimeUnit unit) { throw new UnsupportedOperationException(); }
+                @Override public void execute(Runnable command) { throw new UnsupportedOperationException(); }
+            };
+
+            Method schedule = ParallelTaskExecutor.class.getDeclaredMethod("schedule", Runnable.class, ExecutorService.class);
+            schedule.setAccessible(true);
+
+            InvocationTargetException ex = assertThrows(InvocationTargetException.class,
+                    () -> schedule.invoke(executor, (Runnable) () -> {}, failing));
+            assertTrue(ex.getCause() instanceof IllegalStateException);
+            assertEquals(1, executor.getPendingTaskCount(), "pending count should remain for the already running task");
+        } finally {
+            release.countDown();
+            executor.awaitCompletion();
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    @DisplayName("Shutdown hook should force shutdownNow when interrupted")
+    void shouldForceShutdownNowWhenShutdownHookInterrupted() throws Exception {
+        AtomicBoolean shutdownCalled = new AtomicBoolean(false);
+        AtomicBoolean shutdownNowCalled = new AtomicBoolean(false);
+
+        ExecutorService interruptingExecutor = new AbstractExecutorService() {
+            @Override
+            public void shutdown() {
+                shutdownCalled.set(true);
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                shutdownNowCalled.set(true);
+                return Collections.emptyList();
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return shutdownCalled.get() || shutdownNowCalled.get();
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return shutdownNowCalled.get();
+            }
+
+            @Override
+            public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                throw new InterruptedException("simulated interruption");
+            }
+
+            @Override
+            public void execute(Runnable command) {
+                command.run();
+            }
+        };
+
+        Constructor<ParallelTaskExecutor> ctor =
+                ParallelTaskExecutor.class.getDeclaredConstructor(ExecutorService.class, int.class, ExecutorService.class);
+        ctor.setAccessible(true);
+        ParallelTaskExecutor executor = ctor.newInstance(interruptingExecutor, 1, null);
+
+        try {
+            ParallelTaskExecutor.runShutdownHook(executor);
+            assertTrue(shutdownCalled.get(), "shutdown should be attempted first");
+            assertTrue(shutdownNowCalled.get(), "shutdownNow should be called on interruption");
+            assertTrue(Thread.currentThread().isInterrupted(), "interrupt status should be preserved");
+        } finally {
+            Thread.interrupted(); // clear interrupt flag for subsequent tests
+        }
+    }
+
+    @Test
     @DisplayName("awaitTermination should handle virtual executor with zero timeout")
     void shouldAwaitTerminationWithVirtualExecutorZeroTimeout() throws InterruptedException {
         ParallelTaskExecutor executor = ParallelTaskExecutor.createExecutor();

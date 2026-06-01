@@ -1,8 +1,10 @@
 # common-utils-concurrency
 
-Utilities for concurrent execution in standalone Java applications.
+Part of the common-utils classes, designed to help when writing standalone Java applications.
 
-## ParallelTaskExecutor Primer
+This subpackage addresses the following needs:
+
+## Parallel tasks execution
 
 `ParallelTaskExecutor` is a thread-safe executor designed for coordinated parallel work:
 submit many tasks, wait for all of them, then continue.
